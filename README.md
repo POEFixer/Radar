@@ -1,6 +1,6 @@
 # Radar — POE2Fixer Plugin SDK Example
 
-Current version: 1.0.8
+Current version: 1.0.9
 
 Requires POE2Fixer 364 or newer.
 
@@ -26,6 +26,7 @@ This repository is the plugin folder from the POE2Fixer source tree (`Plugins/Ra
 
 - `POEFixer/plugin_sdk/` - the POE2Fixer Plugin SDK v6 headers (`PluginAbi.h`, `PluginSDK.h`)
 - `POEFixer/imgui/` - the Dear ImGui sources the DLL compiles against
+- `POEFixer/core/` - small self-contained helper headers used by the plugin
 - `tools/plugin_i18n/gen.py` - the translation tool: after editing `Plugins/Radar/lang/en.json` run `python tools/plugin_i18n/gen.py Plugins/Radar` (it rewrites the embedded English header); `--gate` checks every language file and the keys the sources use
 
 1. Install Visual Studio 2022 with the "Desktop development with C++" workload (MSVC v143, Windows 10/11 SDK).

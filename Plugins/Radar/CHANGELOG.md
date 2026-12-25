@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.9
+
+- The colours you choose are kept after a restart.
+- Your minions and other allies are no longer drawn as monsters.
+- Settings survive a PC crash or a damaged file, and drawing takes less work per frame.
+
 ## 1.0.8
 
 - Built with the current plugin SDK headers (desktop 398: Path of Exile 2 1.0). Nothing changes in what the plugin does.

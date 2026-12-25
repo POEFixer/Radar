@@ -1,27 +1,17 @@
-// File: Plugins/Radar/src/Radar.cpp
+// The Radar plugin: monsters, NPCs, chests, area transitions, the player and the walkable map on
+// the in-game large map, through SDK services only (no memory read, no offset).
 //
-// Radar test plugin (SDK v6).
+// PLUGIN_EXPORTS (set in the vcxproj) makes PluginSDK.h emit the PluginSDK_AttachHost export and
+// define PLUGIN_API as __declspec(dllexport).
 //
-// Demonstrates that the v6 SDK is sufficient for a real radar overlay:
-//   - No direct memory reads (everything goes through ctx()->Service.Method())
-//   - No hardcoded offsets
-//   - Renders Monsters / NPCs / Chests / AreaTransitions / Player + walkable
-//     map onto the large-map overlay via ctx()->Render.GridToLargeMap()
-//
-// Settings persist via RadarSettings::Save/Load (see RadarSettings.h).
-//
-// PLUGIN_EXPORTS is set in the vcxproj preprocessor definitions, which makes
-// PluginSDK.h emit the PluginSDK_AttachHost export and define PLUGIN_API as
-// __declspec(dllexport).
-//
-// Texts follow the program language (PluginI18n.h): lang/<code>.json next to the
-// DLL, English compiled in through lang_en.generated.h (python
-// tools/plugin_i18n/gen.py Plugins/Radar after editing lang/en.json).
+// After editing lang/en.json run python tools/plugin_i18n/gen.py Plugins/Radar (it writes
+// lang_en.generated.h, the English every language falls back to: PluginI18n.h).
 
 #include "../../../POEFixer/plugin_sdk/PluginSDK.h"
 #include "lang_en.generated.h"   // once per DLL, after PluginSDK.h
 
 #include "RadarSettings.h"
+#include "SettingsFile.h"
 
 #include <imgui.h>
 
@@ -41,12 +31,11 @@ public:
         if (ctx()->ImGuiContext) {
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         }
-        m_s.Load(DirectoryPath());
+        LoadSettings();
 
-        // No grid load here and no OnAreaChange: the event fires when the worker
-        // sees the area change, before the new walkable grid may be parsed.
-        // DrawUI polls the grid pointer instead and rebuilds its point cache
-        // when it changes.
+        // No grid load here and no OnAreaChange: the event fires when the host's worker sees the
+        // area change, before the new walkable grid may be parsed. DrawUI polls the grid pointer
+        // instead (RefreshWalkableCache).
 
         ctx()->Log.Info("Radar v6 enabled");
     }
@@ -111,45 +100,84 @@ public:
         if (ctx()->ImGuiContext) {
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         }
-        // One transform per frame, checked before the entities are fetched: that is
-        // wasted work on the frames the large map is closed.
+        // Checked before the entities are fetched: that is wasted work while the large map is closed.
         const PluginSDK::MapTransform t = ctx()->Render.GetLargeMapTransform();
         if (!t.IsVisible) return;
+        if (!std::isfinite(t.ScaleX) || !std::isfinite(t.ScaleY) ||
+            t.ScaleX == 0.f || t.ScaleY == 0.f) return;
+        MapView view{ t, HeightFactor(t) };
 
         const PluginSDK::Entity player = CollectEntities();
-        // The host projection takes heights RELATIVE to the player (the built-in
-        // radar passes entityZ - playerZ); absolute heights shift every point.
-        const float playerZ = player.IsValid ? player.TerrainHeight : 0.f;
+        view.playerZ = player.IsValid ? player.TerrainHeight : 0.f;
 
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
         if (!dl) return;
+        view.clipMin = dl->GetClipRectMin();
+        view.clipMax = dl->GetClipRectMax();
 
         if (m_s.DrawWalkable) {
             RefreshWalkableCache();
-            DrawWalkable(dl, t, playerZ);
+            DrawWalkable(dl, view);
         } else if (m_walkable.Valid()) {
             // Do not keep an old area's grid pinned while the layer is off.
             m_walkable.Reset();
             for (auto& level : m_levels) level.clear();
         }
-        DrawEntities(dl, playerZ);
-        DrawPlayer(dl, player, playerZ);
+        DrawEntities(dl, view);
+        // The map is centred on the player: the transform's centre is the player's own point.
+        if (player.IsValid) {
+            dl->AddCircleFilled(ImVec2(t.CenterX, t.CenterY), 6.f,
+                                ImGui::ColorConvertFloat4ToU32(m_s.PlayerColor));
+        }
     }
 
     void SaveSettings() override {
-        m_s.Save(DirectoryPath());
+        const std::string text = m_s.ToText();
+        if (m_file.ShouldReadAgain(text)) LoadSettings();
+        else m_file.Save(text);
     }
 
 private:
+    void LoadSettings() {
+        m_file.Load(DirectoryPath() / "config" / "settings.json",
+                    [this](const std::string& text) { return m_s.FromText(text); },
+                    [this] { return m_s.ToText(); });
+        if (const std::string problem = m_file.TakeProblem(); !problem.empty())
+            ctx()->Log.Warn(("[Radar] " + problem).c_str());
+    }
+
+    // This frame's large map. Every point is projected here with the one transform DrawUI took
+    // (the math of Render.GridToLargeMap): a host call per point costs a bridge crossing each, and
+    // the calls after a new game tick would use another place of the player than those before it.
+    struct MapView {
+        PluginSDK::MapTransform t;
+        float heightFactor = 0.f;   // see HeightFactor
+        float playerZ = 0.f;
+        ImVec2 clipMin, clipMax;
+
+        // Heights count from the player's (the map is centred on the player): an absolute
+        // height would shift every point.
+        ImVec2 Project(float gridX, float gridY, float z) const {
+            const float dX = gridX - t.PlayerGridX;
+            const float dY = gridY - t.PlayerGridY;
+            return ImVec2(t.CenterX + t.ScaleX * (dX - dY),
+                          t.CenterY + t.ScaleY * ((z - playerZ) * heightFactor - (dX + dY)));
+        }
+        // On screen, or within `margin` pixels of it.
+        bool Shows(const ImVec2& p, float margin) const {
+            return p.x >= clipMin.x - margin && p.x <= clipMax.x + margin &&
+                   p.y >= clipMin.y - margin && p.y <= clipMax.y + margin;
+        }
+    };
+
     // Every kStep-th cell on each axis is a walkable dot.
     static constexpr int   kStep = 4;
-    // Neighbouring walkable dots are at least this far apart on screen: the
-    // lattice is thinned (by powers of two) until they are.
+    // Neighbouring walkable dots are at least this far apart on screen: the lattice is thinned
+    // (by powers of two) until they are.
     static constexpr float kMinDotSpacingPx = 12.f;
-    // At most this many walkable dots per frame. A zoomed-out large map has
-    // hundreds of thousands of on-screen samples; drawing them all costs the whole
-    // program its frame rate even when DrawUI itself is fast (the vertices are
-    // rebuilt and uploaded every frame).
+    // At most this many walkable dots per frame. A zoomed-out large map has hundreds of thousands of
+    // samples on screen; drawing them all costs the whole program its frame rate even when DrawUI
+    // itself is fast (the vertices are rebuilt and uploaded every frame).
     static constexpr size_t kMaxDots = 20000;
     // Lattice levels: a point is in level L when ix and iy are both multiples of
     // 2^L but not both of 2^(L+1) (the last level keeps the rest), so levels >= L
@@ -168,11 +196,9 @@ private:
         return level;
     }
 
-    // Fetches the player and the entity types the radar draws into m_entities.
-    // GetSnapshot() without a filter copies EVERY entity with its strings (about
-    // 10 us each): a map holds 6000+ entities, mostly ones the radar never draws,
-    // and that alone took 55-85 ms per frame (measured). The type filter skips the
-    // other entities before their strings are read.
+    // Fetches the player and the entity types the radar draws into m_entities. GetSnapshot() without
+    // a filter copies every entity with its strings, about 10 us each: 55-85 ms per frame on a map
+    // with 6000+ entities (measured). The type filter skips the others before their strings are read.
     PluginSDK::Entity CollectEntities() {
         const PluginSDK::EntityType types[] = {
             PluginSDK::EntityType::Monster, PluginSDK::EntityType::NPC,
@@ -195,61 +221,45 @@ private:
         return player;
     }
 
-    void DrawEntities(ImDrawList* dl, float playerZ) {
+    // m_entities holds only the types whose layer is on (CollectEntities).
+    void DrawEntities(ImDrawList* dl, const MapView& view) {
+        constexpr float kRadius = 4.f;
+        ImU32 rarity[4];
+        for (int i = 0; i < 4; ++i) rarity[i] = ImGui::ColorConvertFloat4ToU32(m_s.RarityColor[i]);
+        const ImU32 npc = ImGui::ColorConvertFloat4ToU32(m_s.NpcColor);
+        const ImU32 chest = ImGui::ColorConvertFloat4ToU32(m_s.ChestColor);
+        const ImU32 chestOpened = ImGui::ColorConvertFloat4ToU32(m_s.ChestOpenedColor);
+        const ImU32 transition = ImGui::ColorConvertFloat4ToU32(m_s.TransitionColor);
+
         for (const auto& e : m_entities) {
             if (!e.IsValid) continue;
+            ImU32 color = 0;
             switch (e.EntityType) {
                 case PluginSDK::EntityType::Monster:
-                    if (m_s.DrawMonsters && e.CurrentHP > 0) {
-                        int idx = std::clamp(e.Rarity, 0, 3);
-                        DrawDot(dl, e, playerZ, m_s.RarityColor[idx]);
-                    }
+                    // The player's own minions and other allies are Monster entities too.
+                    if (e.CurrentHP <= 0 || e.EntityState == PluginSDK::EntityState::MonsterFriendly) continue;
+                    color = rarity[std::clamp(e.Rarity, 0, 3)];
                     break;
-                case PluginSDK::EntityType::NPC:
-                    if (m_s.DrawNpcs) DrawDot(dl, e, playerZ, m_s.NpcColor);
-                    break;
-                case PluginSDK::EntityType::Chest:
-                    if (m_s.DrawChests) {
-                        DrawDot(dl, e, playerZ,
-                                e.IsChestOpened ? m_s.ChestOpenedColor
-                                                : m_s.ChestColor);
-                    }
-                    break;
-                case PluginSDK::EntityType::AreaTransition:
-                    if (m_s.DrawTransitions) DrawDot(dl, e, playerZ, m_s.TransitionColor);
-                    break;
-                default:
-                    break;
+                case PluginSDK::EntityType::NPC:            color = npc; break;
+                case PluginSDK::EntityType::Chest:          color = e.IsChestOpened ? chestOpened : chest; break;
+                case PluginSDK::EntityType::AreaTransition: color = transition; break;
+                default: continue;
             }
+            const ImVec2 at = view.Project(e.GridPositionX, e.GridPositionY, e.TerrainHeight);
+            if (view.Shows(at, kRadius)) dl->AddCircleFilled(at, kRadius, color);
         }
     }
 
-    void DrawPlayer(ImDrawList* dl, const PluginSDK::Entity& p, float playerZ) {
-        if (!p.IsValid) return;
-        DrawDot(dl, p, playerZ, m_s.PlayerColor, 6.f);
-    }
-
-    void DrawDot(ImDrawList* dl, const PluginSDK::Entity& e, float playerZ,
-                 const ImVec4& color, float radius = 4.f) {
-        float sx = 0.f, sy = 0.f;
-        if (!ctx()->Render.GridToLargeMap(
-                e.GridPositionX, e.GridPositionY,
-                e.TerrainHeight - playerZ, sx, sy)) return;
-        dl->AddCircleFilled(ImVec2(sx, sy), radius,
-                            ImGui::ColorConvertFloat4ToU32(color));
-    }
-
-    // The walkable dots are sampled ONCE per grid, not per frame. Two host calls
-    // per sampled cell per frame (height + projection) made DrawUI scale with the
-    // whole area and pass the host's 50 ms watchdog budget on large areas.
-    // The host re-parses the grid on area change and the buffer pointer flips;
-    // the pinned handle keeps the old address from being reused.
+    // The walkable dots are sampled once per grid, not per frame: two host calls per sampled cell
+    // (height and projection) on every frame grow with the area and pass the host's 50 ms DrawUI
+    // budget on a large one. The host parses the grid again on an area change and the buffer pointer
+    // moves; the pinned handle keeps the old address from being reused.
     void RefreshWalkableCache() {
         auto current = ctx()->Terrain.GetWalkableGrid();
         if (current.Data() == m_walkable.Data()) return;
         PluginSDK::HeightGridHandle heights = ctx()->Terrain.GetHeightGrid();
-        // A publish between the two calls would pair this grid with another
-        // area's heights: try again next frame.
+        // A publish between the two calls would pair this grid with another area's heights: try again
+        // on the next frame.
         if (ctx()->Terrain.GetWalkableGrid().Data() != current.Data()) return;
         m_walkable = std::move(current);
         BuildWalkPoints(heights);
@@ -269,22 +279,21 @@ private:
         const int hw = heights.Width();
         const int hh = heights.Height();
 
-        // POE2 packs the walkable grid as 4-bit-per-tile (even column = low
-        // nibble, odd column = high nibble). Reference: ComputeWalkablePixelsImpl
-        // in POEFixer/radar/radar/Radar.cpp. Non-zero cell == walkable.
+        // 4 bits per cell: an even column is the low nibble, an odd one the high nibble; non-zero is
+        // walkable. The host's radar decodes it the same way (ComputeWalkablePixelsImpl in
+        // POEFixer/radar/radar/Radar.cpp).
         const size_t rowStrideBytes = static_cast<size_t>(w / 2);
         for (int gy = 0; gy < h; gy += kStep) {
             for (int gx = 0; gx < w; gx += kStep) {
-                // Bounded by the handle's buffer size in case dims and buffer
-                // ever drift apart.
+                // Bounded by the buffer too, should its size and the dimensions ever disagree.
                 const size_t byteIdx = static_cast<size_t>(gy) * rowStrideBytes
                                      + static_cast<size_t>(gx / 2);
                 if (byteIdx >= sizeBytes) continue;
                 const uint8_t cell = (gx & 1) ? (grid[byteIdx] >> 4)
                                               : (grid[byteIdx] & 0x0F);
                 if (cell == 0) continue;
-                // The height grid has its own dimensions; outside it the height
-                // is 0, as Terrain.GetTerrainHeight answers.
+                // The height grid has its own dimensions; outside it the height is 0, as
+                // Terrain.GetTerrainHeight answers.
                 float z = 0.f;
                 if (hd && gx < hw && gy < hh)
                     z = hd[static_cast<size_t>(gy) * static_cast<size_t>(hw) + static_cast<size_t>(gx)];
@@ -296,11 +305,10 @@ private:
         }
     }
 
-    // The projection's height factor is the profile's world-to-grid constant
-    // (about 0.092), NOT Terrain.GetWorldToGridConvertor() (world units per cell,
-    // about 10.9). Read it back from the host projection: at the player's own
-    // cell only the height term moves the point. Both probes match the transform
-    // exactly when they saw the same host frame; otherwise keep the last value.
+    // The projection's height factor is the host's world-to-grid constant (about 0.092), NOT
+    // Terrain.GetWorldToGridConvertor() (world units per cell, about 10.9). It is read back from the
+    // host's projection: at the player's own cell only the height term moves the point. Both probes
+    // match the transform exactly when they saw the same host frame; otherwise the last value stays.
     float HeightFactor(const PluginSDK::MapTransform& t) {
         constexpr float kProbeZ = 1000.f;
         float ax = 0.f, ay = 0.f, bx = 0.f, by = 0.f;
@@ -317,30 +325,21 @@ private:
         return m_heightFactor;
     }
 
-    // Projects the cached points locally with the frame's transform (the same
-    // math as Render.GridToLargeMap) and draws only the on-screen ones.
-    void DrawWalkable(ImDrawList* dl, const PluginSDK::MapTransform& t, float playerZ) {
-        if (!std::isfinite(t.ScaleX) || !std::isfinite(t.ScaleY) ||
-            t.ScaleX == 0.f || t.ScaleY == 0.f) return;
-        const float k = HeightFactor(t);
-        const float spacing = kStep * std::hypot(t.ScaleX, t.ScaleY);
-        const ImVec2 clipMin = dl->GetClipRectMin();
-        const ImVec2 clipMax = dl->GetClipRectMax();
+    void DrawWalkable(ImDrawList* dl, const MapView& view) {
+        const float size = 2.f;
+        const float spacing = kStep * std::hypot(view.t.ScaleX, view.t.ScaleY);
 
-        // Coarse to fine: a finer level is added only while the dots stay at least
-        // kMinDotSpacingPx apart and the frame stays within kMaxDots.
+        // Coarse to fine: a finer level is added only while the dots stay at least kMinDotSpacingPx
+        // apart and the frame stays within kMaxDots.
         m_dots.clear();
         for (int level = kLevels - 1; level >= 0; --level) {
             if (spacing * static_cast<float>(1u << level) < kMinDotSpacingPx) break;
             const size_t before = m_dots.size();
             for (const WalkPoint& p : m_levels[level]) {
-                const float dX = static_cast<float>(p.ix * kStep) - t.PlayerGridX;
-                const float dY = static_cast<float>(p.iy * kStep) - t.PlayerGridY;
-                const float sx = t.CenterX + t.ScaleX * (dX - dY);
-                const float sy = t.CenterY + t.ScaleY * ((p.z - playerZ) * k - (dX + dY));
-                if (sx < clipMin.x - 2.f || sx > clipMax.x || sy < clipMin.y - 2.f || sy > clipMax.y)
-                    continue;
-                m_dots.push_back(ImVec2(sx, sy));
+                const ImVec2 at = view.Project(static_cast<float>(p.ix * kStep), static_cast<float>(p.iy * kStep), p.z);
+                if (!view.Shows(at, size)) continue;
+                m_dots.push_back(at);
+                if (m_dots.size() > kMaxDots) break;   // too many: this level is dropped below
             }
             if (m_dots.size() > kMaxDots) {
                 m_dots.resize(before);
@@ -348,28 +347,24 @@ private:
             }
         }
 
-        const float size = 2.f;
         const ImU32 color = ImGui::ColorConvertFloat4ToU32(m_s.WalkableColor);
         for (const ImVec2& d : m_dots) {
-            // StrokeLegacy keeps the 4-vertex rectangle: since ImGui 1.93 a rect at
-            // fractional coordinates otherwise takes the anti-aliased fill (8
-            // vertices, 30 indices), about three times the cost.
+            // StrokeLegacy keeps the 4-vertex rectangle: since ImGui 1.93 a rectangle at fractional
+            // coordinates otherwise takes the anti-aliased fill (8 vertices, 30 indices), about three
+            // times the cost.
             dl->AddRectFilled(d, ImVec2(d.x + size, d.y + size), color,
                               0.0f, ImDrawFlags_StrokeLegacy);
         }
     }
 
     RadarSettings                   m_s;
+    SettingsFile                    m_file;
     PluginSDK::WalkableGridHandle   m_walkable;
     std::vector<WalkPoint>          m_levels[kLevels];
     std::vector<ImVec2>             m_dots;   // this frame's walkable dots
     std::vector<PluginSDK::Entity>  m_entities;   // this frame's drawn entity types
     float                           m_heightFactor = 0.f;
 };
-
-// ----------------------------------------------------------------------------
-// v6 factory exports
-// ----------------------------------------------------------------------------
 
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() {
     return new RadarPlugin();
@@ -383,6 +378,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "Radar",
     "Radar",
-    "1.0.8",
+    "1.0.9",
     "POEFixer",
     "Draws nearby monsters, NPCs, chests, area transitions and the walkable map on the in-game large map.")
