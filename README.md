@@ -1,6 +1,6 @@
 # Radar — POE2Fixer Plugin SDK Example
 
-Current version: 1.0.9
+Current version: 1.1.0
 
 Requires POE2Fixer 364 or newer.
 
